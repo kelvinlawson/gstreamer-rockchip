@@ -7,8 +7,8 @@ the MPP video decode/encode and RGA convert elements - `mppvideodec`,
 This is a downstream fork of JeffyCN's `gstreamer-rockchip`
 (https://github.com/JeffyCN/mirrors, `gstreamer-rockchip` branch).
 
-Removes commit `ec14edc` ("mppdec: Refactor a bit"), that introduced regressions
-(memory leak and JPEG stall).
+Removes commit `ec14edc` ("mppdec: Refactor a bit") that introduced regressions
+(memory leak and JPEG stall), and adds other improvements.
 
 ## Building
 
