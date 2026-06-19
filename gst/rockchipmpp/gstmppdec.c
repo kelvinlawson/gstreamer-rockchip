@@ -29,6 +29,8 @@
 #include "gstmppallocator.h"
 #include "gstmppdec.h"
 
+#include <gst/video/video-info-dma.h>
+
 #define GST_CAT_DEFAULT mpp_dec_debug
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
 
@@ -443,12 +445,48 @@ gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
   }
 
   if (self->dma_feature) {
-    /*
-     * Keep output_state->caps fixed for gst_pad_set_caps(), and force
-     * DMABuf memory feature when requested by dma-feature=true.
-     */
-    gst_caps_set_features (output_state->caps, 0,
-        gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_DMABUF, NULL));
+    GstVideoInfoDmaDrm drm_info;
+
+    /* Offer DMA-BUF output: both the legacy DMABuf caps and the DMA_DRM caps
+     * (with an explicit modifier, as required by importers such as
+     * gtk4paintablesink), and let the peer choose. output_state->caps must
+     * stay single and fixed for gst_pad_set_caps(), so if the peer is not
+     * ready (no peer, empty, or ANY, e.g. while a downstream glupload is still
+     * initialising) keep the sysmem caps: it always negotiates, and a later
+     * RECONFIGURE re-runs negotiation and upgrades to DMA-BUF.
+     *
+     * Modifier 0 is DRM_FORMAT_MOD_LINEAR. */
+    if (gst_video_info_dma_drm_from_video_info (&drm_info,
+            &output_state->info, 0)) {
+      GstCaps *drm_caps = gst_video_info_dma_drm_to_caps (&drm_info);
+
+      if (drm_caps) {
+        GstCaps *offer = gst_caps_copy (output_state->caps);
+        GstCaps *peer_caps;
+
+        gst_caps_set_features (offer, 0,
+            gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_DMABUF, NULL));
+        gst_caps_append (offer, drm_caps);      /* takes ownership of drm_caps */
+
+        peer_caps = gst_pad_peer_query_caps (decoder->srcpad, offer);
+        gst_caps_unref (offer);
+
+        if (peer_caps && !gst_caps_is_empty (peer_caps)
+            && !gst_caps_is_any (peer_caps)) {
+          GstCaps *chosen = gst_caps_fixate (peer_caps);
+
+          if (gst_caps_features_contains (gst_caps_get_features (chosen, 0),
+                  GST_CAPS_FEATURE_MEMORY_DMABUF)) {
+            gst_caps_unref (output_state->caps);
+            output_state->caps = chosen;
+          } else {
+            gst_caps_unref (chosen);
+          }
+        } else if (peer_caps) {
+          gst_caps_unref (peer_caps);
+        }
+      }
+    }
   }
 
   *info = output_state->info;
