@@ -50,6 +50,13 @@ G_DEFINE_ABSTRACT_TYPE (GstMppDec, gst_mpp_dec, GST_TYPE_VIDEO_DECODER);
  * per-output gst_video_decoder_get_frames() walk cannot degrade to O(N^2). */
 #define GST_MPP_DEC_MAX_PENDING_FRAMES 64
 
+/* Upper bound for a "header-only" input buffer. Parameter-set NALs (SPS
+ * ~10-60 bytes, PPS ~5-10 bytes) split out of a keyframe by upstream parsing
+ * arrive as tiny untimestamped buffers; real coded pictures are bigger even
+ * when fully skipped, and legitimate tiny P-skip frames carry a valid PTS,
+ * so requiring BOTH (no pts AND <= this size) is safe. */
+#define GST_MPP_DEC_HEADER_ONLY_MAX_SIZE 128
+
 #define MPP_TO_GST_PTS(pts) ((pts) * GST_MSECOND)
 
 #define GST_MPP_DEC_TASK_STARTED(decoder) \
@@ -802,11 +809,21 @@ gst_mpp_dec_get_frame (GstVideoDecoder * decoder, GstClockTime pts)
         GST_DEBUG_OBJECT (self, "using matched frame (#%d)",
             frame->system_frame_number);
 
-        /* Discard out-dated frames for some broken videos */
+        /* Discard out-dated frames for some broken videos.
+         * Also discard untimestamped frames submitted before the matched one
+         * (positional check via system_frame_number, since they have no pts
+         * to compare). The matcher skips invalid-pts frames and the original
+         * sweep ignored them, so they could only leave via the pending cap.
+         * Outputs arrive in display order: once a later frame has matched, an
+         * older untimestamped frame's output is not coming (it either never
+         * decoded (a split-out parameter set) or already passed through the
+         * no-match path). */
         for (l = frames; l != NULL; l = l->next) {
           GstVideoCodecFrame *f = l->data;
 
-          if (GST_CLOCK_TIME_IS_VALID (f->pts) && f->pts < frame->pts) {
+          if ((GST_CLOCK_TIME_IS_VALID (f->pts) && f->pts < frame->pts)
+              || (!GST_CLOCK_TIME_IS_VALID (f->pts)
+                  && f->system_frame_number < frame->system_frame_number)) {
             GST_WARNING_OBJECT (self, "discarding out-dated frame (#%d)",
                 f->system_frame_number);
 
@@ -1249,6 +1266,30 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 
   /* NOTE: Sub-class takes over the MPP packet when success */
   mpkt = NULL;
+
+  /* Header-only inputs (parameter sets split out of a keyframe by upstream
+   * parsing, seen with cameras that marker-terminate SPS/PPS RTP packets)
+   * are consumed by MPP but never produce an output frame. Their codec frame
+   * would sit on the GstVideoDecoder pending list forever, invisible to the
+   * PTS matcher and to the out-dated sweep, until the pending cap trims it.
+   * Release it right away, AFTER the bytes were fed to MPP (the decoder
+   * still needs the parameter sets): pending entries stay in parity with
+   * future decoder outputs, so such streams self-clean instead of pinning
+   * the cap. */
+  if (!GST_CLOCK_TIME_IS_VALID (frame->pts)
+      && mapinfo.size <= GST_MPP_DEC_HEADER_ONLY_MAX_SIZE) {
+    GST_DEBUG_OBJECT (self, "releasing header-only frame (#%d, %"
+        G_GSIZE_FORMAT " bytes, no pts) - no decoder output will match it",
+        frame->system_frame_number, mapinfo.size);
+
+    gst_buffer_unmap (frame->input_buffer, &mapinfo);
+    gst_video_decoder_release_frame (decoder, frame);
+
+    GST_MPP_DEC_UNLOCK (decoder);
+
+    return self->task_ret;
+  }
+
   gst_buffer_unmap (frame->input_buffer, &mapinfo);
 
   /* No need to keep input arround */
